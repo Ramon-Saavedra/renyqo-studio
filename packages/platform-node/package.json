@@ -1,0 +1,14 @@
+{
+  "name": "@studio/platform-node",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "dependencies": {
+    "@studio/contracts": "workspace:*",
+    "@studio/engine": "workspace:*",
+    "better-sqlite3": "13.2.0"
+  }
+}

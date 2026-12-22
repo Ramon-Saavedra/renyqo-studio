@@ -1,0 +1,11 @@
+{
+  "name": "@studio/runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@studio/contracts": "workspace:*",
+    "@studio/platform-node": "workspace:*",
+    "fastify": "5.12.10"
+  }
+}

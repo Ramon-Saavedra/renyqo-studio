@@ -1,0 +1,12 @@
+[
+  {
+    "version": 1,
+    "file": "0001-execution-spine.sql",
+    "sha256": "a80524272fdb6b95256221b79f1f48a3b1e5941e5a0ffa1115fd2bf452c15fe0"
+  },
+  {
+    "version": 2,
+    "file": "0002-owned-execution.sql",
+    "sha256": "00061b1e408818bd89e0aad712074cda8e1ef24e46959c0b105a95e632cf6107"
+  }
+]

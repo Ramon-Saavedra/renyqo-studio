@@ -1,0 +1,12 @@
+pnpm-lock.yaml
+pnpm-workspace.yaml
+migrations/
+node_modules/
+**/node_modules/
+dist/
+coverage/
+playwright-report/
+test-results/
+*.exe
+*.db
+*.db-*

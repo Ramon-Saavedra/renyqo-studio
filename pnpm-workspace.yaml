@@ -1,0 +1,17 @@
+{
+  "packages": [
+    "apps/*",
+    "packages/*"
+  ],
+  "storeDir": "C:/Users/GBT H510M_NVDA/AppData/Local/RenyqoStudio/pnpm-store",
+  "pmOnFail": "error",
+  "runtimeOnFail": "error",
+  "runtime": false,
+  "verifyDepsBeforeRun": "error",
+  "ignoreScripts": true,
+  "ignorePnpmfile": true,
+  "strictPeerDependencies": true,
+  "engineStrict": true,
+  "saveExact": true,
+  "enableGlobalVirtualStore": false
+}

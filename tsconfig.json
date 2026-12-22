@@ -1,0 +1,17 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "packages/contracts"
+    },
+    {
+      "path": "packages/engine"
+    },
+    {
+      "path": "packages/platform-node"
+    },
+    {
+      "path": "apps/runner"
+    }
+  ]
+}

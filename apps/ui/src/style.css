@@ -1,0 +1,53 @@
+body {
+  font-family: system-ui, sans-serif;
+  background: #f6f7fa;
+  color: #19212d;
+  margin: 0;
+}
+main {
+  max-width: 900px;
+  margin: auto;
+  padding: 2rem;
+}
+section {
+  background: white;
+  border: 1px solid #ccd3de;
+  border-radius: 0.5rem;
+  padding: 1.5rem;
+  margin: 1.5rem 0;
+}
+button,
+select {
+  font: inherit;
+  margin: 0.5rem;
+  padding: 0.5rem;
+}
+label {
+  display: block;
+}
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 3px solid #185ec8;
+  outline-offset: 3px;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 24rem;
+  overflow: auto;
+  background: #edf0f5;
+  padding: 1rem;
+}
+.digest {
+  overflow-wrap: anywhere;
+}
+[role='alert'] {
+  color: #8c1717;
+}
+dt {
+  font-weight: bold;
+}
+dd {
+  margin-bottom: 0.5rem;
+}
