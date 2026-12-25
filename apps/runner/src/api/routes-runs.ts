@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import {
   CancelRequest,
   FixtureApprovalRequest,
-  FixturePlanRequest,
+  PlanRequest,
   FixtureRunRequest,
   RunParams,
   parse,
@@ -24,15 +24,16 @@ export function registerRunRoutes(
     assertRunOwner: (request: object, runId: string) => HumanSession;
   },
 ): void {
-  app.post('/api/v1/plans', { schema: { body: FixturePlanRequest } }, async (request) => {
+  app.post('/api/v1/plans', { schema: { body: PlanRequest } }, async (request) => {
     for (const [id, owner] of deps.planOwners)
       if (owner.expiresAt <= new Date().toISOString()) deps.planOwners.delete(id);
     if (deps.planOwners.size >= 100) throw Error('QUEUE_FULL');
     const actor = sessionFrom(deps.sessions, request);
-    const plan = deps.runtime.seal(
-      actor.principalId,
-      parse(FixturePlanRequest, request.body).scenario,
-    );
+    const input = parse(PlanRequest, request.body);
+    const plan =
+      'checkId' in input
+        ? await deps.runtime.sealBackend(actor.principalId)
+        : deps.runtime.seal(actor.principalId, input.scenario);
     deps.planOwners.set(plan.id, { principal: actor.principalId, expiresAt: plan.expiresAt });
     return plan;
   });
@@ -61,11 +62,20 @@ export function registerRunRoutes(
     if (run.status === 'queued' && !deps.tasks.has(run.id)) {
       let execution: ReturnType<FixtureRuntime['run']>;
       try {
+        await deps.runtime.prepare(run.id);
+        // A duplicate request may have started or completed this run while preflight awaited I/O.
+        const current = deps.runtime.store.snapshot(run.id);
+        if (current.status !== 'queued' || deps.tasks.has(run.id)) {
+          deps.runtime.discardPrepared(run.id);
+          reply.code(202);
+          return { schemaVersion: 1, run: current };
+        }
         execution = deps.runtime.run(run.id);
         deps.errors.delete(run.id);
       } catch (error) {
         if (error instanceof Error && error.message === 'PLAN_STALE') {
-          deps.runtime.store.blockStale(run.id);
+          if (deps.runtime.store.snapshot(run.id).status === 'queued')
+            deps.runtime.store.blockStale(run.id);
           throw error;
         }
         if (!(error instanceof Error) || error.message !== 'RESOURCE_UNAVAILABLE') throw error;

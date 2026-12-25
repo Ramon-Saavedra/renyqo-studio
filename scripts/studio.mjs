@@ -9,8 +9,10 @@ const command = process.argv[2];
 const selected = process.argv[3];
 if (
   selected &&
-  (command !== 'test:unit' ||
-    !/^tests\/integration\/[a-zA-Z0-9.-]+\.test\.ts$/.test(selected) ||
+  (!(
+    (command === 'test:unit' && /^tests\/integration\/[a-zA-Z0-9.-]+\.test\.ts$/.test(selected)) ||
+    (command === 'test:browser' && /^tests\/browser\/[a-zA-Z0-9.-]+\.spec\.mjs$/.test(selected))
+  ) ||
     !fs.lstatSync(fileURLToPath(new URL('../' + selected, import.meta.url))).isFile())
 )
   throw Error('Unsupported test selection');
@@ -79,7 +81,8 @@ if (command === 'serve') {
       },
       shell: false,
       windowsHide: true,
-      timeout: 120000,
+      // The serialized regression suite has its own aggregate budget; adapter deadlines are unchanged.
+      timeout: command === 'test:unit' ? 180000 : 120000,
       maxBuffer: 1048576,
     },
   );

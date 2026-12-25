@@ -33,12 +33,25 @@ export async function collectFixtureArtifacts(
       evidenceComplete = false;
     }
   }
+  return {
+    evidence,
+    evidenceComplete,
+    ...(await publishArtifacts(directory, destinationDirectory, runId, logNames)),
+  };
+}
+
+export async function publishArtifacts(
+  directory: string,
+  destinationDirectory: string,
+  runId: string,
+  logNames: readonly string[],
+) {
   const artifacts: NonNullable<Completion['artifacts']>[number][] = [];
   let storageFailure = false;
   try {
     fs.mkdirSync(destinationDirectory);
     for (const name of [...logNames, 'result.json']) {
-      const kind = name === 'result.json' ? 'result' : 'log';
+      const kind = name === 'result.json' || name === 'format-inputs.txt' ? 'result' : 'log';
       const source = path.join(directory, name);
       if (!fs.existsSync(source)) continue;
       const stat = fs.lstatSync(source);
@@ -66,5 +79,5 @@ export async function collectFixtureArtifacts(
   } catch {
     storageFailure = true;
   }
-  return { evidence, evidenceComplete, artifacts, storageFailure };
+  return { artifacts, storageFailure };
 }

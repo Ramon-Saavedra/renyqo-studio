@@ -1,3 +1,7 @@
+import { watchBackendInputs } from './backend-watch.js';
+import { BackendRepository, fileDigest, type BackendCapture } from './backend-repository.js';
+import { collectBackendArtifacts } from './backend-artifacts.js';
+import type { BackendContext } from '@studio/contracts';
 import { acquireRuntimeLease } from './runtime-lease.js';
 import { collectFixtureArtifacts } from './fixture-artifacts.js';
 export { acquireRuntimeLease };
@@ -13,13 +17,14 @@ import { BoundedLogs } from './bounded-logs.js';
 import { hostMetrics } from './host-metrics.js';
 import { EmergencyJournal } from './emergency-journal.js';
 import { runtimePaths } from './runtime.js';
-import { superviseFixture, type JobExecution } from './supervisor.js';
+import { superviseFixture, superviseBackend, type JobExecution } from './supervisor.js';
 const sha = (file: string) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 export class FixtureRuntime {
   readonly store: ExecutionStore;
   readonly events: DurableEvents;
   lastAdmission: { budget: FixtureBudget; reason: ReturnType<typeof fixtureAdmission> } | undefined;
   private readonly active = new Map<string, JobExecution>();
+  private readonly prepared = new Map<string, BackendCapture>();
   private readonly completions = new Set<Promise<RunSnapshot>>();
   private closing: Promise<void> | undefined;
   private readonly context: FixtureContext;
@@ -31,6 +36,7 @@ export class FixtureRuntime {
       helperManifest: string;
       fixture: string;
       installationId: string;
+      backend?: BackendRepository;
       metrics?: () => FixtureBudget;
       onOutput?: (runId: string, channel: 'out' | 'err', text: string) => void;
       writeLog?: (file: number, text: string) => void;
@@ -73,6 +79,7 @@ export class FixtureRuntime {
     fixture: string;
     installationId: string;
     migrations: string;
+    backend?: BackendRepository;
     metrics?: () => FixtureBudget;
     onOutput?: (runId: string, channel: 'out' | 'err', text: string) => void;
     writeLog?: (file: number, text: string) => void;
@@ -109,7 +116,26 @@ export class FixtureRuntime {
   seal(principal: string, scenario: FixtureMode) {
     return this.store.seal(principal, scenario, this.context);
   }
+  async sealBackend(principal: string) {
+    if (!this.options.backend) throw Error('NOT_FOUND');
+    return this.store.sealBackend(principal, (await this.options.backend.capture()).context);
+  }
+  discardPrepared(runId: string): void {
+    this.prepared.delete(runId);
+  }
+  async prepare(runId: string): Promise<void> {
+    const context = this.store.contextForRun(runId);
+    if ('checkId' in context) {
+      if (!this.options.backend) throw Error('PLAN_STALE');
+      this.prepared.set(runId, await this.options.backend.revalidate(context));
+    }
+  }
   run(runId: string, deadlineMs = 5000): Promise<RunSnapshot> {
+    const plannedContext = this.store.contextForRun(runId);
+    const backend = 'checkId' in plannedContext;
+    const capture = this.prepared.get(runId);
+    this.prepared.delete(runId);
+    if (backend && (!capture || !this.options.backend)) throw Error('PLAN_STALE');
     if (this.active.size) throw Error('RESOURCE_UNAVAILABLE');
     const budget = this.metrics(),
       reason = fixtureAdmission(budget);
@@ -124,18 +150,29 @@ export class FixtureRuntime {
       sha(helper.artifact) !== this.context.helperSha256
     )
       throw Error('PLAN_STALE');
-    if (sha(this.options.fixture) !== this.context.fixtureSha256) throw Error('PLAN_STALE');
+    if (!backend && sha(this.options.fixture) !== this.context.fixtureSha256)
+      throw Error('PLAN_STALE');
     const started = performance.now();
+    const startedAt = new Date().toISOString();
+    const parserOutput = { out: '', err: '', complete: true };
 
     const local = process.env.LOCALAPPDATA;
     if (!local) throw Error('Private runtime missing');
     const directory = path.join(runtimePaths(local).temporary, 'attempt-' + randomUUID());
     const artifactDirectory = path.join(runtimePaths(local).root, 'artifacts', runId);
-    const active = this.store.activate(runId, this.context, directory, artifactDirectory);
+    const active = this.store.activate(
+      runId,
+      backend ? plannedContext : this.context,
+      directory,
+      artifactDirectory,
+    );
+    let watch: ReturnType<typeof watchBackendInputs> | undefined;
+    let inputManifestSha256 = '';
     let logs: BoundedLogs | undefined;
     let storageFailure = false,
       job: JobExecution;
     try {
+      if (backend && capture) watch = watchBackendInputs(capture.context.repository);
       fs.mkdirSync(directory);
       const identity = fs.lstatSync(directory, { bigint: true });
       this.store.confirmScratch(
@@ -145,7 +182,7 @@ export class FixtureRuntime {
         identity.ino.toString(),
       );
       const fixture = path.join(directory, 'fixture.cjs');
-      fs.copyFileSync(this.options.fixture, fixture);
+      if (!backend) fs.copyFileSync(this.options.fixture, fixture);
       logs = new BoundedLogs(
         directory,
         this.options.writeLog
@@ -156,20 +193,48 @@ export class FixtureRuntime {
               )
           : undefined,
       );
-      job = superviseFixture({
+      const fixed =
+        backend && capture
+          ? (() => {
+              const manifest = path.join(directory, 'format-inputs.txt');
+              fs.writeFileSync(
+                manifest,
+                'backend-format-v1\n' +
+                  capture.inputs
+                    .map(
+                      (input) => Buffer.from(input.file).toString('base64') + '\t' + input.sha256,
+                    )
+                    .join('\n') +
+                  '\n',
+                { flag: 'wx' },
+              );
+              return {
+                format: true as const,
+                cli: capture.cli,
+                repository: capture.context.repository,
+                inputsManifest: manifest,
+                manifestSha256: (inputManifestSha256 = fileDigest(manifest)),
+              };
+            })()
+          : null;
+      const callbacks = {
         node: this.options.node,
         helperManifest: this.options.helperManifest,
         directory,
-        fixture,
-        scenario: active.scenario,
-        expectedFixtureSha256: this.context.fixtureSha256,
         epoch: this.store.epoch,
-        deadlineMs,
-        identified: (identity) => this.store.identify(active, identity),
-        output: (channel, text) => {
+        deadlineMs: backend ? 120000 : deadlineMs,
+        identified: (identity: Parameters<ExecutionStore['identify']>[1]) => {
+          if (watch?.hasDrift()) throw Error('PLAN_STALE');
+          this.store.identify(active, identity);
+        },
+        output: (channel: 'out' | 'err', text: string) => {
           try {
             if (!logs) throw Error('Log unavailable');
             logs.write(channel, text);
+            if (backend) {
+              if (parserOutput[channel].length + text.length > 65536) parserOutput.complete = false;
+              parserOutput[channel] = (parserOutput[channel] + text).slice(0, 65536);
+            }
             this.store.recordOutput(active, channel, text);
             this.options.onOutput?.(runId, channel, text);
           } catch {
@@ -184,8 +249,19 @@ export class FixtureRuntime {
             this.active.get(runId)?.cancel();
           }
         },
-      });
+      };
+      if (fixed) job = superviseBackend({ ...callbacks, ...fixed });
+      else {
+        if (!active.scenario) throw Error('Invalid fixture plan');
+        job = superviseFixture({
+          ...callbacks,
+          fixture,
+          scenario: active.scenario,
+          expectedFixtureSha256: this.context.fixtureSha256,
+        });
+      }
     } catch {
+      watch?.close();
       logs?.close();
       return Promise.resolve(
         this.store.finish(active, {
@@ -217,6 +293,36 @@ export class FixtureRuntime {
           } catch {
             storageFailure = true;
           }
+          if (backend && capture && this.options.backend) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            const completion = await collectBackendArtifacts({
+              repository: this.options.backend,
+              context: plannedContext as BackendContext,
+              node: this.options.node,
+              cli: capture.cli,
+              inputs: capture.inputs,
+              expectedInputManifestSha256: inputManifestSha256,
+              inputDrift: () => watch?.hasDrift() ?? true,
+              directory,
+              destination: artifactDirectory,
+              runId,
+              logs: logs?.names ?? [],
+              stdout: parserOutput.out,
+              stderr: parserOutput.err,
+              parserOutputComplete: parserOutput.complete,
+              storageFailure,
+              job: result,
+              startedAt,
+              elapsedMs: performance.now() - started,
+            });
+            return this.store.finish(active, {
+              ...completion,
+              exitCode: result.exitCode,
+              treeEmpty: result.treeEmpty,
+              streamsClosed: result.streamsClosed,
+            });
+          }
+          if (!active.scenario) throw Error('Invalid fixture plan');
           const {
             evidence,
             evidenceComplete,
@@ -282,6 +388,7 @@ export class FixtureRuntime {
         throw error;
       })
       .finally(() => {
+        watch?.close();
         clearInterval(monitor);
         logs?.close();
         this.active.delete(runId);
@@ -308,6 +415,7 @@ export class FixtureRuntime {
     return this.closing;
   }
   private async shutdown(): Promise<void> {
+    this.prepared.clear();
     let persistenceFailed = false;
     for (const [runId, job] of this.active) {
       try {

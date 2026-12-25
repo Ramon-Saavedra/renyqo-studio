@@ -1,12 +1,20 @@
 import { ExecutionQueries } from './execution-queries.js';
 import fs from 'node:fs';
 import { assertPrivateDatabaseFile } from './database-path.js';
-import { canonicalJson, fixturePlanSnapshot } from '@studio/engine';
+import { canonicalJson, fixturePlanSnapshot, backendPlanSnapshot } from '@studio/engine';
 import Database from 'better-sqlite3';
 import { createHash, randomUUID } from 'node:crypto';
-import { parse, FixtureMode, RunEvent as RunEventSchema } from '@studio/contracts';
+import {
+  parse,
+  FixtureMode,
+  ExecutionContext as ExecutionContextSchema,
+  RunEvent as RunEventSchema,
+} from '@studio/contracts';
 import type {
   FixtureContext,
+  BackendContext,
+  BackendFormatPlan,
+  ExecutionContext,
   FixturePlan,
   RunEvent,
   RunState,
@@ -19,6 +27,7 @@ interface PlanRow {
   context_digest: string;
   scope_digest: string;
   risk: string;
+  policy_version: number;
   check_id: string;
   check_version: number;
   parameters_digest: string;
@@ -37,15 +46,16 @@ interface RunRow {
   acceptance_json: string;
   request_digest: string;
 }
-export interface ActiveFixture {
+export interface ActiveExecution {
   runId: string;
   attemptId: string;
   processResourceId: string;
   scratchResourceId: string;
   terminationIntentId: string;
   artifactResourceId?: string;
-  scenario: FixtureMode;
-  context: FixtureContext;
+  checkId: string;
+  scenario?: FixtureMode;
+  context: ExecutionContext;
 }
 export interface Completion {
   status: 'passed' | 'failed' | 'canceled' | 'interrupted' | 'unknown';
@@ -55,6 +65,7 @@ export interface Completion {
   streamsClosed: boolean;
   evidenceComplete: boolean;
   result: unknown;
+  endContext?: ExecutionContext | null;
   artifacts?: readonly {
     id: string;
     rootId: 'logs' | 'artifacts';
@@ -158,7 +169,12 @@ export class ExecutionStore {
     this.insert('principals', {
       id,
       kind: 'human',
-      scopes_json: JSON.stringify(['fixture:approve', 'fixture:execute']),
+      scopes_json: JSON.stringify([
+        'fixture:approve',
+        'fixture:execute',
+        'backend:approve',
+        'backend:execute',
+      ]),
       revoked_at: null,
     });
   }
@@ -180,27 +196,25 @@ export class ExecutionStore {
       throw Error('PLAN_STALE');
     return plan;
   }
-  seal(principal: string, scenario: FixtureMode, context: FixtureContext): FixturePlan {
+  private sealSnapshot(
+    snapshot: ReturnType<typeof fixturePlanSnapshot> | ReturnType<typeof backendPlanSnapshot>,
+    risk: 'safe-local' | 'human-required',
+  ) {
     this.admissionStorage();
-    this.human(principal, 'fixture:execute');
-    parse(FixtureMode, scenario);
-    const now = Date.now(),
-      id = randomUUID(),
-      createdAt = new Date(now).toISOString(),
-      expiresAt = new Date(now + 120000).toISOString();
-    const snapshot = fixturePlanSnapshot(scenario, context, createdAt, expiresAt);
-    const { definition, parameters, scope } = snapshot;
+    const id = randomUUID();
+    const { definition, parameters, scope, context, createdAt, expiresAt } = snapshot;
     const contextDigest = digest(context),
       scopeDigest = digest(scope),
       parametersDigest = digest(parameters);
     const planDigest = digest(snapshot);
+    const policyVersion = 'policyVersion' in definition ? definition.policyVersion : 1;
     this.insert('plans', {
       id,
       plan_digest: planDigest,
       context_digest: contextDigest,
       scope_digest: scopeDigest,
-      policy_version: 1,
-      risk: 'human-required',
+      policy_version: policyVersion,
+      risk,
       check_id: definition.id,
       check_version: 1,
       parameters_digest: parametersDigest,
@@ -211,22 +225,61 @@ export class ExecutionStore {
       created_at: createdAt,
       expires_at: expiresAt,
     });
+    return { id, digest: planDigest, expiresAt };
+  }
+  seal(principal: string, scenario: FixtureMode, context: FixtureContext): FixturePlan {
+    this.human(principal, 'fixture:execute');
+    parse(FixtureMode, scenario);
+    const now = Date.now(),
+      createdAt = new Date(now).toISOString(),
+      expiresAt = new Date(now + 120000).toISOString();
+    const value = this.sealSnapshot(
+      fixturePlanSnapshot(scenario, context, createdAt, expiresAt),
+      'human-required',
+    );
     return {
       schemaVersion: 1,
       checkId: 'studio.fixture',
       stepKey: 'only',
       risk: 'human-required',
-      id,
-      digest: planDigest,
+      ...value,
       scenario,
-      expiresAt,
       context,
     };
   }
+  sealBackend(principal: string, context: BackendContext): BackendFormatPlan {
+    this.human(principal, 'backend:execute');
+    const now = Date.now(),
+      createdAt = new Date(now).toISOString(),
+      expiresAt = new Date(now + 120000).toISOString();
+    const value = this.sealSnapshot(
+      backendPlanSnapshot(context, createdAt, expiresAt),
+      'safe-local',
+    );
+    return {
+      schemaVersion: 1,
+      checkId: 'be.format.file',
+      stepKey: 'only',
+      risk: 'safe-local',
+      ...value,
+      context,
+    };
+  }
+  contextForRun(runId: string): ExecutionContext {
+    const row = this.row<{ context_json: string }>(
+      'SELECT p.context_json FROM plans p JOIN runs r ON r.plan_id=p.id WHERE r.id=?',
+      runId,
+    );
+    return parse(ExecutionContextSchema, JSON.parse(row.context_json));
+  }
   approve(principal: string, planId: string, planDigest: string): string {
     this.admissionStorage();
-    this.human(principal, 'fixture:approve');
-    const plan = this.plan(planId, planDigest),
+    const checkedPlan = this.plan(planId, planDigest);
+    this.human(
+      principal,
+      checkedPlan.check_id === 'be.format.file' ? 'backend:approve' : 'fixture:approve',
+    );
+    const plan = checkedPlan,
       id = randomUUID();
     this.insert('approvals', {
       id,
@@ -251,7 +304,11 @@ export class ExecutionStore {
     if (!/^[a-zA-Z0-9._:-]{1,128}$/.test(key)) throw Error('INVALID_INPUT');
     const bodyDigest = digest({ planId, planDigest, approvalId });
     return this.transaction((emit) => {
-      this.human(principal, 'fixture:execute');
+      const requestedPlan = this.row<PlanRow>('SELECT * FROM plans WHERE id=?', planId);
+      this.human(
+        principal,
+        requestedPlan.check_id === 'be.format.file' ? 'backend:execute' : 'fixture:execute',
+      );
       const existing = this.db
         .prepare('SELECT * FROM runs WHERE initiator_id=? AND idempotency_key=?')
         .get(principal, key) as RunRow | undefined;
@@ -277,7 +334,7 @@ export class ExecutionStore {
         plan_digest: planDigest,
         context_digest: plan.context_digest,
         scope_digest: plan.scope_digest,
-        risk: 'human-required',
+        risk: plan.risk,
         check_id: plan.check_id,
         check_version: plan.check_version,
         parameters_digest: plan.parameters_digest,
@@ -296,7 +353,10 @@ export class ExecutionStore {
     });
   }
   private authorization(principal: string, plan: PlanRow, approvalId: string): void {
-    this.human(principal, 'fixture:execute');
+    this.human(
+      principal,
+      plan.check_id === 'be.format.file' ? 'backend:execute' : 'fixture:execute',
+    );
     const approval = this.row<{
       principal_id: string;
       plan_id: string;
@@ -313,10 +373,10 @@ export class ExecutionStore {
   }
   activate(
     runId: string,
-    expectedContext: FixtureContext,
+    expectedContext: ExecutionContext,
     directory: string,
     artifactDirectory?: string,
-  ): ActiveFixture {
+  ): ActiveExecution {
     return this.transaction((emit) => {
       const run = this.row<RunRow>('SELECT * FROM runs WHERE id=?', runId);
       if (run.status !== 'queued') throw Error('CONFLICT');
@@ -352,7 +412,7 @@ export class ExecutionStore {
           installation_id: this.installationId,
           run_id: runId,
           attempt_id: attempt,
-          adapter_id: 'studio.fixture',
+          adapter_id: plan.check_id,
           adapter_version: 1,
           kind,
           creator: run.initiator_id,
@@ -361,7 +421,7 @@ export class ExecutionStore {
           ...(kind === 'scratch' ? { protection_reason: 'M02 fixture diagnostic retained' } : {}),
           created_at: at,
           identity_json: JSON.stringify(identity),
-          policy_version: 1,
+          policy_version: plan.policy_version,
         });
         this.insert('resource_intents', {
           id: randomUUID(),
@@ -383,6 +443,7 @@ export class ExecutionStore {
             'stdout.log',
             'stderr.log',
             'result.json',
+            ...(plan.check_id === 'be.format.file' ? ['format-inputs.txt'] : []),
             ...Array.from({ length: 7 }, (_, i) => [
               'stdout-' + (i + 1) + '.log',
               'stderr-' + (i + 1) + '.log',
@@ -394,7 +455,7 @@ export class ExecutionStore {
           installation_id: this.installationId,
           run_id: runId,
           attempt_id: attempt,
-          adapter_id: 'studio.fixture',
+          adapter_id: plan.check_id,
           adapter_version: 1,
           kind: 'artifact',
           creator: run.initiator_id,
@@ -403,7 +464,7 @@ export class ExecutionStore {
           protection_reason: 'M02 evidence retained',
           created_at: at,
           identity_json: JSON.stringify(identity),
-          policy_version: 1,
+          policy_version: plan.policy_version,
         });
         this.insert('resource_intents', {
           id: randomUUID(),
@@ -443,8 +504,32 @@ export class ExecutionStore {
         acquired_at: at,
         expires_at: new Date(Date.now() + 60000).toISOString(),
       });
+      if (plan.check_id === 'be.format.file') {
+        for (const kind of ['configuration', 'input', 'installation']) {
+          const lockId =
+            'backend-' + kind + '-' + digest((expectedContext as BackendContext).repository);
+          this.db.prepare('INSERT OR IGNORE INTO lock_resources(id) VALUES(?)').run(lockId);
+          const fencing = this.row<{ next_fencing_token: number }>(
+            'SELECT next_fencing_token FROM lock_resources WHERE id=?',
+            lockId,
+          ).next_fencing_token;
+          this.insert('resource_leases', {
+            id: randomUUID(),
+            lock_id: lockId,
+            resource_id: processResource,
+            installation_id: this.installationId,
+            run_id: runId,
+            attempt_id: attempt,
+            mode: 'shared',
+            supervisor_epoch: this.epoch,
+            fencing_token: fencing,
+            acquired_at: at,
+            expires_at: new Date(Date.now() + 180000).toISOString(),
+          });
+        }
+      }
       emit(runId, 'run.started', { startedAt: at });
-      emit(runId, 'attempt.started', { checkId: 'studio.fixture', ordinal: 1 }, attempt);
+      emit(runId, 'attempt.started', { checkId: plan.check_id, ordinal: 1 }, attempt);
       return {
         runId,
         attemptId: attempt,
@@ -452,12 +537,15 @@ export class ExecutionStore {
         scratchResourceId: scratchResource,
         terminationIntentId: termination,
         ...(artifactResource ? { artifactResourceId: artifactResource } : {}),
-        scenario: (JSON.parse(plan.parameters_json) as { scenario: FixtureMode }).scenario,
+        checkId: plan.check_id,
+        ...(plan.check_id === 'studio.fixture'
+          ? { scenario: parse(FixtureMode, JSON.parse(plan.parameters_json).scenario) }
+          : {}),
         context: expectedContext,
       };
     });
   }
-  recordOutput(active: ActiveFixture, channel: 'out' | 'err', text: string): void {
+  recordOutput(active: ActiveExecution, channel: 'out' | 'err', text: string): void {
     this.admissionStorage();
     this.transaction((emit) => {
       for (let offset = 0; offset < text.length; offset += 8192)
@@ -469,7 +557,7 @@ export class ExecutionStore {
         );
     });
   }
-  confirmScratch(active: ActiveFixture, directory: string, device: string, inode: string): void {
+  confirmScratch(active: ActiveExecution, directory: string, device: string, inode: string): void {
     this.db
       .transaction(() => {
         const resource = this.row<{ state: string; identity_json: string }>(
@@ -499,9 +587,12 @@ export class ExecutionStore {
       .immediate();
   }
   identify(
-    active: ActiveFixture,
+    active: ActiveExecution,
     identity: { pid: number; creation: string; epoch: string },
   ): void {
+    const run = this.row<RunRow>('SELECT * FROM runs WHERE id=?', active.runId);
+    const stored = this.row<PlanRow>('SELECT * FROM plans WHERE id=?', run.plan_id);
+    this.authorization(run.initiator_id, this.plan(stored.id, stored.plan_digest), run.approval_id);
     if (
       identity.epoch !== this.epoch ||
       !Number.isInteger(identity.pid) ||
@@ -579,7 +670,7 @@ export class ExecutionStore {
       return this.snapshot(runId);
     });
   }
-  finish(active: ActiveFixture, completion: Completion): RunSnapshot {
+  finish(active: ActiveExecution, completion: Completion): RunSnapshot {
     return this.transaction((emit) => {
       const safe = completion.treeEmpty && completion.streamsClosed;
       const current = this.snapshot(active.runId);
@@ -602,7 +693,11 @@ export class ExecutionStore {
           at,
           completion.exitCode,
           completion.outcome,
-          digest(active.context),
+          'endContext' in completion
+            ? completion.endContext
+              ? digest(completion.endContext)
+              : null
+            : digest(active.context),
           JSON.stringify(completion.result),
           active.attemptId,
           active.runId,

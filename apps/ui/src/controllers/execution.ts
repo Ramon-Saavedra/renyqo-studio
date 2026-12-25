@@ -1,4 +1,4 @@
-import type { FixturePlan as Plan, RunSnapshot } from '@studio/contracts';
+import type { ExecutionPlan as Plan, RunSnapshot } from '@studio/contracts';
 import type { HttpClient } from '../api/http.js';
 
 export type RunSnapshotView = RunSnapshot & { blocked?: string | null };
@@ -6,7 +6,12 @@ export type RunSnapshotView = RunSnapshot & { blocked?: string | null };
 const OUTPUT_CAP = 200_000;
 
 export async function inspectPlan(client: HttpClient, scenario: string): Promise<Plan> {
-  return client.request<Plan>('/plans', { schemaVersion: 1, scenario });
+  return client.request<Plan>(
+    '/plans',
+    scenario === 'be.format.file'
+      ? { schemaVersion: 1, checkId: 'be.format.file' }
+      : { schemaVersion: 1, scenario },
+  );
 }
 
 export async function authorizeAndRun(client: HttpClient, plan: Plan): Promise<RunSnapshotView> {
