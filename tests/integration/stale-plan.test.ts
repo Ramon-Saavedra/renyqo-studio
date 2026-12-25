@@ -28,6 +28,7 @@ it('G11 HTTP context drift blocks the queued run with 409 and no execution inten
       headers: { Origin: api.origin, 'Content-Type': 'application/json' },
       body: JSON.stringify({ schemaVersion: 1, bootstrapToken: api.bootstrapToken }),
     });
+    expect(bootstrap.status).toBe(200);
     const cookie = bootstrap.headers.get('set-cookie')!.split(';')[0]!,
       csrf = ((await bootstrap.json()) as { csrf: string }).csrf;
     const call = (route: string, body: unknown) =>
@@ -42,12 +43,16 @@ it('G11 HTTP context drift blocks the queued run with 409 and no execution inten
         },
         body: JSON.stringify(body),
       });
-    const plan = (await (
-        await call('/plans', { schemaVersion: 1, scenario: 'success' })
-      ).json()) as { id: string; digest: string },
-      approval = (await (
-        await call('/approvals', { schemaVersion: 1, planId: plan.id, planDigest: plan.digest })
-      ).json()) as { approvalId: string };
+    const planResponse = await call('/plans', { schemaVersion: 1, scenario: 'success' });
+    expect(planResponse.status).toBe(200);
+    const plan = (await planResponse.json()) as { id: string; digest: string };
+    const approvalResponse = await call('/approvals', {
+      schemaVersion: 1,
+      planId: plan.id,
+      planDigest: plan.digest,
+    });
+    expect(approvalResponse.status).toBe(200);
+    const approval = (await approvalResponse.json()) as { approvalId: string };
     fs.appendFileSync(fixture, '\n// controlled source drift\n');
     const body = {
       schemaVersion: 1,

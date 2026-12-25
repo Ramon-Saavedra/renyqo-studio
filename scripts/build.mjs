@@ -130,7 +130,10 @@ if (process.argv[2] !== '--typecheck') {
     { shell: false, windowsHide: true, timeout: 30000, maxBuffer: 1048576 },
   );
   process.stderr.write(helper.stderr ?? '');
-  if (helper.status !== 0) throw Error('Helper build failed');
+  if (helper.status !== 0) {
+    process.stderr.write(helper.stdout ?? '');
+    throw Error('Helper build failed');
+  }
   manifest.helper = JSON.parse(helper.stdout.toString());
 }
 fs.writeFileSync(

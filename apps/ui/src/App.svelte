@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { FixturePlan as Plan } from '@studio/contracts';
+  import type { ExecutionPlan as Plan } from '@studio/contracts';
   import { createHttpClient } from './api/http.js';
   import { bootstrapFromHash, loadSession, logout } from './api/session.js';
   import { connectRunStream } from './api/run-stream.js';
@@ -21,6 +21,7 @@
   let run = $state<RunSnapshotView | null>(null);
   let output = $state('');
   let scenario = $state('success');
+  let validation = $state('studio.fixture');
   let approved = $state(false);
   let streamState = $state('Disconnected');
   let controller: AbortController | undefined;
@@ -86,7 +87,7 @@
 
   async function inspect() {
     await action(async () => {
-      plan = await inspectPlan(client, scenario);
+      plan = await inspectPlan(client, validation === 'be.format.file' ? validation : scenario);
       approved = false;
     });
   }
@@ -129,10 +130,10 @@
   });
 </script>
 
-<svelte:head><title>Renyqo Studio — Local fixture</title></svelte:head>
+<svelte:head><title>Renyqo Studio — Local validation</title></svelte:head>
 <main>
   <h1>Renyqo Studio</h1>
-  <p>Controlled local fixture · S1.1</p>
+  <p>Controlled local validation · S1.2</p>
   {#if error}<p role="alert">{error}</p>{/if}
   {#if !authenticated}<p>
       Session not authenticated. Open the private runner launch link. The link expires after one
@@ -154,33 +155,79 @@
     <section aria-labelledby="plan-heading">
       <h2 id="plan-heading">1. Inspect plan</h2>
       <label>
-        Scenario <select
-          bind:value={scenario}
+        Validation <select
+          bind:value={validation}
           disabled={busy || (!!run && !terminal.has(run.status))}
+          onchange={() => {
+            plan = null;
+            approved = false;
+          }}
         >
-          <option value="success">Deterministic success</option><option value="failure">
-            Nonzero exit
-          </option><option value="hold">Cancelable execution</option><option value="secret">
-            Output redaction
-          </option><option value="no-evidence">Incomplete evidence</option>
+          <option value="studio.fixture">Controlled fixture</option>
+          <option value="be.format.file">Backend: check src/main.ts</option>
         </select>
       </label>
+      {#if validation === 'studio.fixture'}<label>
+          Scenario <select
+            bind:value={scenario}
+            disabled={busy || (!!run && !terminal.has(run.status))}
+          >
+            <option value="success">Deterministic success</option><option value="failure">
+              Nonzero exit
+            </option><option value="hold">Cancelable execution</option><option value="secret">
+              Output redaction
+            </option><option value="no-evidence">Incomplete evidence</option>
+          </select>
+        </label>{/if}
       <button disabled={busy || (!!run && !terminal.has(run.status))} onclick={inspect}>
         Inspect plan
       </button>
       {#if plan}<dl>
           <dt>Check</dt>
           <dd>{plan.checkId}</dd>
-          <dt>Scenario</dt>
-          <dd>{plan.scenario}</dd>
+          {#if plan.checkId === 'studio.fixture'}
+            <dt>Scenario</dt>
+            <dd>{plan.scenario}</dd>
+          {:else}
+            <dt>Repository</dt>
+            <dd>{plan.context.repository}</dd>
+            <dt>Checkout</dt>
+            <dd>{plan.context.branch} · {plan.context.commit}</dd>
+            <dt>Relevant working tree</dt>
+            <dd>{plan.context.workingTree || 'Clean relevant inputs'}</dd>
+            <dt>Exact command</dt>
+            <dd>
+              <code>
+                {JSON.stringify([
+                  plan.context.nodeExecutable,
+                  plan.context.formatterEntrypoint,
+                  '--check',
+                  'src/main.ts',
+                ])}
+              </code>
+            </dd>
+            <dt>Target fingerprint</dt>
+            <dd class="digest">{plan.context.targetSha256}</dd>
+            <dt>Cache policy</dt>
+            <dd>
+              Disabled; lookup confined to the fresh private attempt. Existing Backend caches are
+              protected.
+            </dd>
+            <dt>Formatter</dt>
+            <dd>Prettier {plan.context.formatterVersion}</dd>
+            <dt>Policy</dt>
+            <dd>R0 / E0 · 1 CPU admission token · 512 MiB Job limit · 120 second timeout</dd>
+          {/if}
           <dt>Plan digest</dt>
           <dd class="digest">{plan.digest}</dd>
           <dt>Expires</dt>
           <dd>{plan.expiresAt}</dd>
         </dl>
         <label>
-          <input type="checkbox" bind:checked={approved} disabled={busy} /> I explicitly authorize this
-          plan and its isolated fixture
+          <input type="checkbox" bind:checked={approved} disabled={busy} /> I explicitly authorize
+          this plan and its {plan.checkId === 'studio.fixture'
+            ? 'isolated fixture'
+            : 'read-only Backend validation'}
         </label>
         <button
           disabled={busy || !approved || (!!run && !terminal.has(run.status))}
@@ -191,6 +238,7 @@
     </section>
     {#if run}<section aria-labelledby="run-heading">
         <h2 id="run-heading">2. Actual execution</h2>
+        <p>Run ID: <code data-testid="run-id">{run.id}</code></p>
         <p role="status">
           State: <strong data-testid="run-status">{run.status}</strong> · Cleanup: {run.cleanupStatus}
         </p>

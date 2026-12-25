@@ -301,6 +301,67 @@ class JobHost
             throw;
         }
     }
+    static string StreamDigest(FileStream stream)
+    {
+        string digest;
+        using (var hash = System.Security.Cryptography.SHA256.Create())
+            digest = BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
+        stream.Position = 0;
+        return digest;
+    }
+    static void PinFormatInputs(string[] args, string privateRoot,
+        System.Collections.Generic.Dictionary<string, IntPtr> directories,
+        System.Collections.Generic.List<FileStream> files)
+    {
+        if (args.Length != 7 || args[6].Length != 64) throw new Exception("Format manifest required");
+        string repository = Path.GetFullPath(args[4]);
+        string backend = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            @"Desktop\renyqo-folder\renyqo-app");
+        string temporary = Path.Combine(privateRoot, "tmp") + Path.DirectorySeparatorChar;
+        bool fixture = repository.StartsWith(temporary, StringComparison.OrdinalIgnoreCase) &&
+            Path.GetFileName(repository).StartsWith("be-format-repository-", StringComparison.Ordinal);
+        if (!String.Equals(repository, backend, StringComparison.OrdinalIgnoreCase) && !fixture)
+            throw new Exception("Backend repository denied");
+        string cli = Path.Combine(repository, @"node_modules\prettier\bin\prettier.cjs");
+        if (!String.Equals(Path.GetFullPath(args[1]), cli, StringComparison.OrdinalIgnoreCase))
+            throw new Exception("Backend formatter denied");
+        if (!Path.GetFullPath(args[5]).StartsWith(Path.GetFullPath(args[2]) + Path.DirectorySeparatorChar,
+            StringComparison.OrdinalIgnoreCase)) throw new Exception("Private format manifest denied");
+        NoLinks(repository);
+        NoLinks(args[5]);
+        PinDirectory(repository, repository, directories);
+        FileStream manifest = PinFile(args[5]);
+        files.Add(manifest);
+        if (manifest.Length > 1048576 || StreamDigest(manifest) != args[6])
+            throw new Exception("Format manifest integrity mismatch");
+        string text;
+        using (var reader = new StreamReader(manifest, Encoding.UTF8, true, 4096, true))
+            text = reader.ReadToEnd();
+        string[] lines = text.TrimEnd('\n').Split('\n');
+        if (lines.Length < 6 || lines.Length > 513 || lines[0] != "backend-format-v1")
+            throw new Exception("Format manifest contract mismatch");
+        var seen = new System.Collections.Generic.Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < lines.Length; i++)
+        {
+            string[] fields = lines[i].Split('\t');
+            if (fields.Length != 2 || fields[1].Length != 64) throw new Exception("Format input contract mismatch");
+            string file = Encoding.UTF8.GetString(Convert.FromBase64String(fields[0]));
+            string full = Path.GetFullPath(file);
+            bool node = String.Equals(full, Path.GetFullPath(args[0]), StringComparison.OrdinalIgnoreCase);
+            if ((!node && !full.StartsWith(repository + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase)) || seen.ContainsKey(full)) throw new Exception("Format input denied");
+            seen.Add(full, true);
+            NoLinks(full);
+            PinDirectory(Path.GetDirectoryName(full), node ? privateRoot : repository, directories);
+            FileStream input = PinFile(full);
+            files.Add(input);
+            if (StreamDigest(input) != fields[1]) throw new Exception("Format input drift");
+        }
+        foreach (string required in new string[] { args[0], cli, Path.Combine(repository, @"src\main.ts"),
+            Path.Combine(repository, ".prettierrc"), Path.Combine(repository, "package-lock.json"),
+            Path.Combine(repository, "package.json"), Path.Combine(repository, ".nvmrc") })
+            if (!seen.ContainsKey(Path.GetFullPath(required))) throw new Exception("Missing format input pin");
+    }
     static int Main(string[] args)
     {
         IntPtr job = IntPtr.Zero;
@@ -321,6 +382,7 @@ class JobHost
         Timer deadline = null;
         Timer escalation = null;
         FileStream pinnedNode = null, pinnedFixture = null;
+        var formatPins = new System.Collections.Generic.List<FileStream>();
         var pins = new System.Collections.Generic.Dictionary<string, IntPtr>(StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -352,6 +414,8 @@ class JobHost
                 return 0;
             }
             if (args.Length < 4 || args.Length > 32) throw new Exception("Expected node, private fixture, directory, mode");
+            bool format = args[3] == "format";
+            bool streamed = format || args[3] == "stream";
             int total = 0;
             foreach (string arg in args)
             {
@@ -365,17 +429,20 @@ class JobHost
             if (!String.Equals(Path.GetFullPath(args[0]), expected, StringComparison.OrdinalIgnoreCase)) throw new Exception(
                 "Runtime denied");
             string tmp = Path.Combine(root, "tmp") + Path.DirectorySeparatorChar;
-            if (!Path.GetFullPath(args[1]).StartsWith(tmp, StringComparison.OrdinalIgnoreCase) || !Path.GetFullPath(args[2]).StartsWith(
-                tmp, StringComparison.OrdinalIgnoreCase) || Path.GetExtension(args[1]) != ".cjs") throw new Exception(
+            if (!format && (!Path.GetFullPath(args[1]).StartsWith(tmp, StringComparison.OrdinalIgnoreCase) || !Path.GetFullPath(args[2]).StartsWith(
+                tmp, StringComparison.OrdinalIgnoreCase) || Path.GetExtension(args[1]) != ".cjs")) throw new Exception(
                 "Private fixture required");
+            if (!Path.GetFullPath(args[2]).StartsWith(tmp, StringComparison.OrdinalIgnoreCase))
+                throw new Exception("Private attempt directory required");
             NoLinks(args[0]);
             NoLinks(args[1]);
             NoLinks(args[2]);
             PinDirectory(Path.GetDirectoryName(args[0]), root, pins);
-            PinDirectory(Path.GetDirectoryName(args[1]), root, pins);
+            if (!format) PinDirectory(Path.GetDirectoryName(args[1]), root, pins);
             PinDirectory(args[2], root, pins);
             pinnedNode = PinFile(args[0]);
             pinnedFixture = PinFile(args[1]);
+            if (format) PinFormatInputs(args, root, pins, formatPins);
             if (args[3] == "stream")
             {
                 if (args.Length != 6 || args[5].Length != 64) throw new Exception("Fixture digest required");
@@ -387,12 +454,12 @@ class JobHost
                 pinnedFixture.Position = 0;
                 if (!String.Equals(digest, args[5], StringComparison.Ordinal)) throw new Exception("Fixture digest mismatch");
             }
-            if (args[3] != "graceful" && args[3] != "ignore" && args[3] != "stream") throw new Exception("Unsupported foundation mode");
+            if (args[3] != "graceful" && args[3] != "ignore" && args[3] != "stream" && !format) throw new Exception("Unsupported foundation mode");
             // The foundation fixture has a hard independent lifetime bound.
             deadline = new Timer(delegate(object state)
                 {
                     Environment.Exit(124);
-                }, null, args[3] == "stream" ? 45000 : 10000, Timeout.Infinite);
+                }, null, format ? 160000 : args[3] == "stream" ? 45000 : 10000, Timeout.Infinite);
             job = CreateJobObject(IntPtr.Zero, null);
             Check(job != IntPtr.Zero, "create-job");
             Check(SetHandleInformation(job, 1, 0), "job-noninherit");
@@ -429,7 +496,7 @@ class JobHost
             Check(CreatePipe(out outputRead, out outputWrite, ref security, 4096), "stdout-pipe");
             Check(CreatePipe(out errorRead, out errorWrite, ref security, 4096), "stderr-pipe");
             Check(SetHandleInformation(outputRead, 1, 0) && SetHandleInformation(errorRead, 1, 0), "parent-read-noninherit");
-            if (args[3] == "stream")
+            if (streamed)
             {
                 Check(CreatePipe(out inputRead, out inputWrite, ref security, 4096), "stdin-pipe");
                 Check(SetHandleInformation(inputWrite, 1, 0), "parent-input-noninherit");
@@ -440,8 +507,11 @@ class JobHost
             Marshal.WriteIntPtr(handles, IntPtr.Size * 2, errorWrite);
             Check(UpdateProcThreadAttribute(attributesBuffer, 0, new IntPtr(0x20002), handles, new IntPtr(IntPtr.Size * 3),
                 IntPtr.Zero, IntPtr.Zero), "explicit-handle-list");
-            string env = "SystemRoot=" + Environment.GetEnvironmentVariable("SystemRoot") + "\0TEMP=" + args[2] + "\0TMP=" + args[2] +
-            "\0PATH=" + Path.GetDirectoryName(args[0]) + "\0\0";
+            string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            string env = "SystemRoot=" + windows + "\0windir=" + windows + "\0ComSpec=" +
+                Path.Combine(windows, @"System32\cmd.exe") + "\0TEMP=" + args[2] + "\0TMP=" + args[2] +
+                "\0PATH=" + Path.GetDirectoryName(args[0]) + "\0NO_COLOR=1\0LANG=C\0" +
+                (format ? "NODE_DISABLE_COMPILE_CACHE=1\0CACHE_DIR=" + args[2] + "\0" : "") + "\0";
             environment = Marshal.StringToHGlobalUni(env);
             StartupInfoEx si = new StartupInfoEx();
             si.info.flags = 0x100;
@@ -451,13 +521,16 @@ class JobHost
             si.info.cb = Marshal.SizeOf(typeof(StartupInfoEx));
             si.attributes = attributesBuffer;
             string command = Quote(args[0]);
-            for (int i = 1;  i < args.Length;  i ++)
-            {
-                if (args[3] == "stream" && i == 5) continue;
-                command += " " + Quote(args[i]);
-            }
+            if (format)
+                command += " " + Quote(args[1]) + " --check " + Quote("src/main.ts");
+            else
+                for (int i = 1; i < args.Length; i++)
+                {
+                    if (args[3] == "stream" && i == 5) continue;
+                    command += " " + Quote(args[i]);
+                }
             Check(CreateProcess(args[0], new StringBuilder(command), IntPtr.Zero, IntPtr.Zero, true, 0x08080404,
-                environment, args[2], ref si, out processInfo), "create-suspended-in-job");
+                environment, format ? args[4] : args[2], ref si, out processInfo), "create-suspended-in-job");
             if (inputRead != IntPtr.Zero)
             {
                 CloseHandle(inputRead);
@@ -476,7 +549,7 @@ class JobHost
             Check(GetProcessTimes(processInfo.process, out creation, out exitTime, out kernelTime, out userTime), "process-identity");
             Frame("assigned:pid=" + processInfo.pid + ",creation=" + creation + ",member=True,jobHandleInherited=False");
             bool cancelledBeforeResume = false;
-            if (args[3] == "stream")
+            if (streamed)
             {
                 string acknowledgment = ControlLine();
                 if (acknowledgment == "cancel")
@@ -514,7 +587,7 @@ class JobHost
                     {
                         string action = ControlLine();  if (action == "cancel")
                         {
-                            Interlocked.CompareExchange(ref reason, 1, 0);  if (args[3] == "stream")
+                            Interlocked.CompareExchange(ref reason, 1, 0);  if (streamed && !format)
                             {
                                 using (FileStream input = new FileStream(new SafeFileHandle(inputWrite, false),
                                 FileAccess.Write, 4096, false))
@@ -523,14 +596,14 @@ class JobHost
                                     0, cancel.Length);  input.Flush();
                                 }
                             }
-                            else File.WriteAllText(Path.Combine(args[2], "cancel"), "cancel");  escalation = new Timer(delegate(object state
+                            else if (!format) File.WriteAllText(Path.Combine(args[2], "cancel"), "cancel");  escalation = new Timer(delegate(object state
                             )
                             {
                                 if (Active(job) > 0)
                                 {
                                     Interlocked.Exchange(ref forced, 1);  TerminateJobObject(job, 124);
                                 }
-                            }, null, 1500, Timeout.Infinite);
+                            }, null, format ? 30000 : 1500, Timeout.Infinite);
                         }
                         else
                         {
@@ -602,6 +675,7 @@ class JobHost
             if (environment != IntPtr.Zero) Marshal.FreeHGlobal(environment);
             if (nul != IntPtr.Zero && nul != new IntPtr(- 1)) CloseHandle(nul);
             if (pinnedFixture != null) pinnedFixture.Dispose();
+            foreach (FileStream input in formatPins) input.Dispose();
             if (pinnedNode != null) pinnedNode.Dispose();
             foreach (IntPtr pin in pins.Values) CloseHandle(pin);
         }

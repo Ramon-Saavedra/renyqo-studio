@@ -30,20 +30,38 @@ export interface JobExecution {
   done: Promise<JobResult>;
   cancel: () => void;
 }
-export function superviseFixture(spec: {
+interface BaseJobSpec {
   node: string;
   helperManifest: string;
   directory: string;
-  fixture: string;
-  scenario: string;
   epoch: string;
   deadlineMs: number;
-  expectedFixtureSha256?: string;
   outputLimit?: number;
   identified: (identity: JobIdentity) => void;
   output: (channel: 'out' | 'err', text: string) => void;
-}): JobExecution {
-  parse(FixtureMode, spec.scenario);
+}
+interface FormatJobSpec extends BaseJobSpec {
+  format: true;
+  cli: string;
+  repository: string;
+  inputsManifest: string;
+  manifestSha256: string;
+}
+export function superviseFixture(
+  spec: BaseJobSpec & {
+    fixture: string;
+    scenario: string;
+    expectedFixtureSha256?: string;
+  },
+): JobExecution {
+  return superviseJob(spec);
+}
+export function superviseBackend(spec: FormatJobSpec): JobExecution {
+  return superviseJob(spec);
+}
+function superviseJob(spec: Parameters<typeof superviseFixture>[0] | FormatJobSpec): JobExecution {
+  const format = 'format' in spec;
+  if (!format) parse(FixtureMode, spec.scenario);
   const local = process.env.LOCALAPPDATA;
   if (!local) throw Error('Private runtime missing');
   const root = runtimePaths(local).root;
@@ -69,10 +87,21 @@ export function superviseFixture(spec: {
   };
   within(path.join(root, 'tools/windows-job-host'), spec.helperManifest);
   within(path.join(root, 'tmp'), spec.directory);
-  if (path.resolve(spec.fixture) !== path.join(path.resolve(spec.directory), 'fixture.cjs'))
-    throw Error('Fixed fixture path required');
-  within(spec.directory, spec.fixture);
-  if (spec.deadlineMs < 100 || spec.deadlineMs > 30000) throw Error('Invalid fixture deadline');
+  if (format) {
+    if (spec.deadlineMs !== 120000) throw Error('Fixed Backend deadline required');
+    within(spec.directory, spec.inputsManifest);
+    if (!/^[a-f0-9]{64}$/.test(spec.manifestSha256)) throw Error('Invalid Backend manifest digest');
+    if (
+      path.resolve(spec.cli) !==
+      path.join(path.resolve(spec.repository), 'node_modules/prettier/bin/prettier.cjs')
+    )
+      throw Error('Fixed Backend formatter required');
+  } else {
+    if (path.resolve(spec.fixture) !== path.join(path.resolve(spec.directory), 'fixture.cjs'))
+      throw Error('Fixed fixture path required');
+    within(spec.directory, spec.fixture);
+    if (spec.deadlineMs < 100 || spec.deadlineMs > 30000) throw Error('Invalid fixture deadline');
+  }
   const manifest = JSON.parse(fs.readFileSync(spec.helperManifest, 'utf8')) as {
     protocolVersion: number;
     artifact: string;
@@ -89,12 +118,24 @@ export function superviseFixture(spec: {
   )
     throw Error('Helper provenance mismatch');
   const fixtureDigest =
-    spec.expectedFixtureSha256 ??
-    createHash('sha256').update(fs.readFileSync(spec.fixture)).digest('hex');
+    (format ? spec.manifestSha256 : spec.expectedFixtureSha256) ??
+    createHash('sha256')
+      .update(fs.readFileSync(format ? spec.inputsManifest : spec.fixture))
+      .digest('hex');
   if (!/^[a-f0-9]{64}$/.test(fixtureDigest)) throw Error('Invalid fixed fixture digest');
   const child = spawn(
     manifest.artifact,
-    [spec.node, spec.fixture, spec.directory, 'stream', spec.scenario, fixtureDigest],
+    format
+      ? [
+          spec.node,
+          spec.cli,
+          spec.directory,
+          'format',
+          spec.repository,
+          spec.inputsManifest,
+          fixtureDigest,
+        ]
+      : [spec.node, spec.fixture, spec.directory, 'stream', spec.scenario, fixtureDigest],
     { stdio: ['pipe', 'pipe', 'pipe'], shell: false, windowsHide: true },
   );
   let reason: JobResult['reason'] = 'exit',

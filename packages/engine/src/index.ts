@@ -17,3 +17,9 @@ export { fixtureAdmission, hardMemoryPressure } from './admission.js';
 export type { FixtureBudget } from './admission.js';
 export { sustainedMemoryPressure } from './admission.js';
 export { canonicalJson, fixturePlanSnapshot } from './fixture-plan.js';
+
+export {
+  backendFormatDefinition,
+  backendPlanSnapshot,
+  classifyBackendFormat,
+} from './backend-format.js';

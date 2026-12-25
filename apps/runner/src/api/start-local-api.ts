@@ -8,7 +8,7 @@ import { registerSessionRoutes } from './routes-session.js';
 import { registerErrorHandler, registerSecurityHook, sessionFrom } from './security.js';
 import { registerSseRoute } from './sse.js';
 
-/** Fixed fixture API. All dependencies and paths originate in trusted local composition. */
+/** Closed local validation API. All dependencies and paths originate in trusted local composition. */
 export async function startLocalApi(
   runtime: FixtureRuntime,
   options: { uiDirectory?: string; now?: () => number } = {},

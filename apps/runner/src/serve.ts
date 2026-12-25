@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FixtureRuntime, runtimePaths } from '@studio/platform-node';
+import { FixtureRuntime, runtimePaths, BackendRepository } from '@studio/platform-node';
 import { startLocalApi } from './api/start-local-api.js';
 
 export async function serve() {
@@ -13,7 +13,7 @@ export async function serve() {
     root = fileURLToPath(new URL('../../../', import.meta.url));
   const build = JSON.parse(fs.readFileSync(path.join(paths.root, 'config/build.json'), 'utf8')) as {
     buildRoot: string;
-    helper?: { artifact: string };
+    helper?: { artifact: string; artifactSha256: string };
   };
   if (path.resolve(build.buildRoot) !== path.resolve(root) || !build.helper)
     throw Error('Complete private build required');
@@ -24,7 +24,18 @@ export async function serve() {
   const stateIdentity = fs.lstatSync(paths.state);
   if (!stateIdentity.isDirectory() || stateIdentity.isSymbolicLink())
     throw Error('Private state directory required');
+  const workspace = JSON.parse(
+    fs.readFileSync(path.join(paths.root, 'config/workspace.json'), 'utf8'),
+  ) as { workspaceRoot: string };
+  const backend = BackendRepository.forInstallation(
+    paths.root,
+    workspace.workspaceRoot,
+    process.execPath,
+    installation.installationId,
+    build.helper.artifactSha256.toLowerCase(),
+  );
   const runtime = await FixtureRuntime.open({
+    backend,
     directory: paths.state,
     node: process.execPath,
     helperManifest: path.join(path.dirname(build.helper.artifact), 'manifest.json'),
